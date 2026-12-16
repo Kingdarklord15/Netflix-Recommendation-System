@@ -1,201 +1,105 @@
+"""Step 5. Score every model on the same test users and write the results.
+
+Run:  python -m src.evaluation
+"""
+
+import json
+
 import pandas as pd
 
-from surprise import Dataset
-from surprise import Reader
-from surprise import SVD
-from surprise import KNNWithMeans
-from surprise import accuracy
+from src.averages import Averages
+from src.config import PROCESSED_DIR, RESULTS_DIR
+from src.hybrid import OriginalHybrid
+from src.item_cf import ItemCF
+from src.metrics import ranking_metrics, rmse, top_k
+from src.popularity import Popularity
+from src.recommend import load_model
+from src.train_test_split import load_holdout, load_train
+from src.user_cf import UserCF
 
-# ==========================
-# Load Official Split
-# ==========================
+HISTORY_SIZES = [1, 3, 5, 10, 20, 40]  # for the new-visitor test
 
-print("Loading datasets...")
 
-train_df = pd.read_csv(
-    "data/processed/train.csv"
-)
+def score_ranking(model, history, hidden, already_seen):
+    return ranking_metrics(top_k(model.rank_scores(history), already_seen), hidden)
 
-test_df = pd.read_csv(
-    "data/processed/test.csv"
-)
 
-print("Train Shape:", train_df.shape)
-print("Test Shape :", test_df.shape)
+def markdown_table(table):
+    rows = [list(table.columns), ["---"] * len(table.columns), *table.values.tolist()]
+    return "\n".join("| " + " | ".join(str(cell) for cell in row) + " |" for row in rows)
 
-# ==========================
-# Build Surprise Trainset
-# ==========================
 
-reader = Reader(
-    rating_scale=(1, 5)
-)
+def main():
+    movies = pd.read_parquet(PROCESSED_DIR / "movies.parquet")
+    n_movies = len(movies)
+    train = load_train(n_movies)
+    history, hidden = load_holdout("test", n_movies)
 
-train_data = Dataset.load_from_df(
-    train_df[
-        ["user_id", "movie_id", "rating"]
-    ],
-    reader
-)
+    hybrid, _ = load_model()  # exactly the file the app uses
+    user_cf, item_cf = UserCF().fit(train), ItemCF().fit(train)
+    star_models = {
+        "Averages only": Averages().fit(train),
+        "UserCF": user_cf,
+        "ItemCF": item_cf,
+        "SVD": hybrid.svd,
+    }
+    ranking_models = {
+        "Popularity": Popularity().fit(train),
+        "UserCF": user_cf,
+        "ItemCF": item_cf,
+        "SVD": hybrid.svd,
+        "Original hybrid (v1)": OriginalHybrid(hybrid.svd).fit(train),
+        "EASE": hybrid.ease,
+        "Dynamic hybrid (v2)": hybrid,
+    }
 
-trainset = train_data.build_full_trainset()
+    stars = {name: rmse(m.predict_stars(history), hidden) for name, m in star_models.items()}
+    ranking = {
+        name: score_ranking(m, history, hidden, history) for name, m in ranking_models.items()
+    }
 
-# Surprise test format:
-# (user, item, true_rating)
+    new_visitor = {name: [] for name in ranking if name not in ("UserCF", "ItemCF")}
+    for size in HISTORY_SIZES:
+        short_history, _ = load_holdout("test", n_movies, first_n=size)
+        for name in new_visitor:
+            # Still skip everything the user had already rated: it can't be in the hidden part.
+            result = score_ranking(ranking_models[name], short_history, hidden, history)
+            new_visitor[name].append(result["map"])
 
-testset = list(
-    zip(
-        test_df["user_id"],
-        test_df["movie_id"],
-        test_df["rating"]
+    results = {
+        "dataset": {
+            "ratings": int(pd.read_parquet(PROCESSED_DIR / "model_dataset.parquet").shape[0]),
+            "train_users": train.shape[0],
+            "test_users": history.shape[0],
+            "movies": n_movies,
+            "hidden_ratings": int(hidden.nnz),
+        },
+        "rmse": stars,
+        "ranking": ranking,
+        "new_visitor": {"ratings_given": HISTORY_SIZES, "map": new_visitor},
+    }
+    RESULTS_DIR.mkdir(exist_ok=True)
+    (RESULTS_DIR / "results.json").write_text(json.dumps(results, indent=2) + "\n")
+
+    star_table = pd.DataFrame({"Model": stars.keys(), "RMSE": [f"{v:.3f}" for v in stars.values()]})
+    ranking_table = pd.DataFrame(
+        {
+            "Model": ranking.keys(),
+            "MAP@10": [f"{r['map']:.3f}" for r in ranking.values()],
+            "NDCG@10": [f"{r['ndcg']:.3f}" for r in ranking.values()],
+            "Users with a hit": [f"{r['hit_rate']:.0%}" for r in ranking.values()],
+            "Catalogue shown": [f"{r['coverage']:.0%}" for r in ranking.values()],
+        }
     )
-)
-
-results = []
-
-# =====================================================
-# USER CF
-# =====================================================
-
-print("\n===== USER CF =====")
-
-user_counts = train_df["user_id"].value_counts()
-
-active_users = user_counts[
-    user_counts >= 10
-].index
-
-train_usercf = train_df[
-    train_df["user_id"].isin(active_users)
-]
-
-test_usercf = test_df[
-    test_df["user_id"].isin(active_users)
-]
-
-train_data_usercf = Dataset.load_from_df(
-    train_usercf[
-        ["user_id", "movie_id", "rating"]
-    ],
-    reader
-)
-
-trainset_usercf = train_data_usercf.build_full_trainset()
-
-testset_usercf = list(
-    zip(
-        test_usercf["user_id"],
-        test_usercf["movie_id"],
-        test_usercf["rating"]
+    ranking_table.to_csv(RESULTS_DIR / "model_comparison.csv", index=False)
+    report = (
+        "# Results\n\nWritten by `python -m src.evaluation`.\n\n"
+        f"## Predicting stars (lower is better)\n\n{markdown_table(star_table)}\n\n"
+        f"## Top 10 recommendations (higher is better)\n\n{markdown_table(ranking_table)}\n"
     )
-)
+    (RESULTS_DIR / "results.md").write_text(report)
+    print(report)
 
-user_model = KNNWithMeans(
-    k=40,
-    min_k=3,
-    sim_options={
-        "name": "cosine",
-        "user_based": True
-    },
-    verbose=True
-)
 
-user_model.fit(trainset_usercf)
-
-predictions = user_model.test(
-    testset_usercf
-)
-
-user_rmse = accuracy.rmse(
-    predictions,
-    verbose=True
-)
-
-results.append(
-    ["UserCF", user_rmse]
-)
-
-# =====================================================
-# ITEM CF
-# =====================================================
-
-print("\n===== ITEM CF =====")
-
-item_model = KNNWithMeans(
-    k=40,
-    min_k=3,
-    sim_options={
-        "name": "cosine",
-        "user_based": False
-    },
-    verbose=True
-)
-
-item_model.fit(trainset_usercf)
-
-predictions = item_model.test(
-    testset_usercf
-)
-
-item_rmse = accuracy.rmse(
-    predictions,
-    verbose=True
-)
-
-results.append(
-    ["ItemCF", item_rmse]
-)
-
-# =====================================================
-# SVD
-# =====================================================
-
-print("\n===== SVD =====")
-
-svd_model = SVD(
-    n_factors=100,
-    n_epochs=20,
-    random_state=42
-)
-
-svd_model.fit(trainset)
-
-predictions = svd_model.test(
-    testset
-)
-
-svd_rmse = accuracy.rmse(
-    predictions,
-    verbose=True
-)
-
-results.append(
-    ["SVD", svd_rmse]
-)
-
-# =====================================================
-# FINAL TABLE
-# =====================================================
-
-results_df = pd.DataFrame(
-    results,
-    columns=[
-        "Model",
-        "RMSE"
-    ]
-)
-
-print("\n========================")
-print("FINAL RESULTS")
-print("========================")
-
-print(
-    results_df.sort_values("RMSE")
-)
-
-results_df.to_csv(
-    "results/model_comparison.csv",
-    index=False
-)
-
-print("\nResults saved!")
+if __name__ == "__main__":
+    main()

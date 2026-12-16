@@ -1,563 +1,111 @@
-import os
-import joblib
-import pandas as pd
+"""Use the trained model: give it some ratings, get recommendations with reasons.
+
+Try it:  python -m src.recommend "The Matrix" "Finding Nemo"
+"""
+
+import sys
+
 import numpy as np
+import pandas as pd
+from scipy.sparse import csr_matrix
 
-# ==========================
-# Paths
-# ==========================
+from src.averages import Averages
+from src.config import MODEL_DIR
+from src.ease import EASE, stars_to_liking
+from src.hybrid import DynamicHybrid
+from src.metrics import top_k
+from src.popularity import Popularity
+from src.svd import SVD
 
-BASE_DIR = os.path.dirname(
-    os.path.dirname(
-        os.path.abspath(__file__)
+
+def load_model(model_dir=MODEL_DIR):
+    """Rebuild the trained hybrid from the saved file."""
+    saved = np.load(model_dir / "recommender.npz")
+    n_movies = len(saved["movie_offset"])
+
+    ease = EASE()
+    ease.weights = csr_matrix(
+        (saved["ease_data"].astype("float32"), saved["ease_indices"], saved["ease_indptr"]),
+        shape=(n_movies, n_movies),
     )
-)
+    svd = SVD()
+    svd.movie_factors = saved["movie_factors"].astype("float32")
+    svd.averages = Averages()
+    svd.averages.overall = float(saved["overall"])
+    svd.averages.movie_offset = saved["movie_offset"]
+
+    popularity = Popularity()
+    popularity.share_who_liked = saved["share_who_liked"]
+    return DynamicHybrid(ease, svd, popularity), saved
+
+
+class Recommender:
+    """Titles are identified by 'movie': their row in movies.csv."""
+
+    def __init__(self, model_dir=MODEL_DIR):
+        self.model, saved = load_model(model_dir)
+        self.star_counts = saved["star_counts"]
+        self.taste_map = saved["taste_map"].astype("float32")
+        self.movies = pd.read_csv(model_dir / "movies.csv", keep_default_na=False)
+        self.titles = self.movies["title"].tolist()
+        self.years = self.movies["year"].tolist()
+        self.n_ratings = self.star_counts.sum(axis=1)
+        self.average = (self.star_counts @ np.arange(1, 6)) / self.n_ratings
+
+    def to_history(self, ratings):
+        """Turn {movie: stars} into a grid with one row."""
+        columns = sorted(ratings)
+        stars = np.array([ratings[c] for c in columns], dtype="float32")
+        return csr_matrix((stars, columns, [0, len(columns)]), shape=(1, len(self.titles)))
+
+    def scores(self, ratings, engine="hybrid"):
+        engines = {
+            "hybrid": self.model,
+            "ease": self.model.ease,
+            "svd": self.model.svd,
+            "popularity": self.model.popularity,
+        }
+        return engines[engine].rank_scores(self.to_history(ratings))[0]
+
+    def recommend(self, ratings, n=20, engine="hybrid"):
+        """The n best titles this person has not rated yet, best first."""
+        scores = self.scores(ratings, engine)
+        return top_k(scores[None, :], self.to_history(ratings), n)[0].tolist()
+
+    def predict_stars(self, ratings):
+        return np.clip(self.model.predict_stars(self.to_history(ratings))[0], 1, 5)
+
+    def reasons(self, ratings, movie, n=3):
+        """Which of the person's ratings pushed this title up the most, as (movie, weight)."""
+        history = self.to_history(ratings)
+        links = self.model.ease.weights[history.indices, movie].toarray().ravel()
+        pushes = links * stars_to_liking(history).data
+        best = np.argsort(-pushes)[:n]
+        return [(int(history.indices[i]), float(pushes[i])) for i in best if pushes[i] > 0]
+
+    def similar(self, movie, n=12):
+        """Titles most strongly linked to this one."""
+        return self.recommend({movie: 5}, n, engine="ease")
+
+    def search(self, text, n=20):
+        """Titles containing the text, most rated first."""
+        text = text.lower().strip()
+        found = [i for i, title in enumerate(self.titles) if text in title.lower()]
+        return sorted(found, key=lambda i: -self.n_ratings[i])[:n]
+
+
+def main():
+    recommender = Recommender()
+    ratings = {}
+    for text in sys.argv[1:] or ["The Matrix", "Finding Nemo"]:
+        for movie in recommender.search(text, 1):
+            ratings[movie] = 5
+            print(f"You liked: {recommender.titles[movie]}")
+
+    print("\nRecommended for you:")
+    for movie in recommender.recommend(ratings, 10):
+        print(f"  {recommender.titles[movie]} ({recommender.years[movie]})")
 
-DATA_PATH = os.path.join(
-    BASE_DIR,
-    "data",
-    "processed",
-    "train.csv"
-)
-
-MODELS = {
-    "SVD": os.path.join(
-        BASE_DIR,
-        "models",
-        "svd.pkl"
-    ),
-    "UserCF": os.path.join(
-        BASE_DIR,
-        "models",
-        "usercf.pkl"
-    ),
-    "ItemCF": os.path.join(
-        BASE_DIR,
-        "models",
-        "itemcf.pkl"
-    ),
-}
-
-# ==========================
-# Cache
-# ==========================
-
-_data_cache = None
-_models_cache = {}
-
-# ==========================
-# Load Data
-# ==========================
-
-def load_data():
-
-    global _data_cache
-
-    if _data_cache is None:
-
-        print(
-            f"Loading data from {DATA_PATH} ..."
-        )
-
-        _data_cache = pd.read_csv(
-            DATA_PATH
-        )
-
-        print(
-            f"Loaded {len(_data_cache):,} ratings"
-        )
-
-    return _data_cache
-
-# ==========================
-# Load Model
-# ==========================
-
-def load_model(
-    model_name="SVD"
-):
-
-    if model_name not in _models_cache:
-
-        path = MODELS[model_name]
-
-        if not os.path.exists(path):
-
-            raise FileNotFoundError(
-                f"{model_name} not found."
-            )
-
-        print(
-            f"Loading {model_name} model..."
-        )
-
-        _models_cache[model_name] = (
-            joblib.load(path)
-        )
-
-    return _models_cache[
-        model_name
-    ]
-
-# ==========================
-# Recommendations
-# ==========================
-
-def recommend_movies(
-    user_id: int,
-    model_name: str = "SVD",
-    top_n: int = 10,
-    min_ratings: int = 20,
-) -> pd.DataFrame:
-
-    df = load_data()
-    model = load_model(model_name)
-
-    if user_id not in df["user_id"].values:
-        raise ValueError(
-            f"User ID {user_id} not found."
-        )
-
-    # =====================================
-    # User Activity
-    # =====================================
-
-    user_history = df[
-        df["user_id"] == user_id
-    ]
-
-    num_ratings = len(
-        user_history
-    )
-
-    print("\n")
-    print("=" * 50)
-    print(f"USER ID: {user_id}")
-    print(f"NUM RATINGS: {num_ratings}")
-    print("=" * 50)
-
-   
-
-    if num_ratings < 10:
-
-        pop_weight = 0.25
-
-    elif num_ratings < 30:
-
-        pop_weight = 0.10
-
-    else:
-
-        pop_weight = 0.05
-
-    svd_weight = (
-        1 - pop_weight
-    )
-
-    print(
-        f"User ratings: {num_ratings}"
-    )
-
-    print(
-        f"SVD weight: {svd_weight}"
-    )
-
-    print(
-        f"Popularity weight: {pop_weight}"
-    )
-
-    # =====================================
-    # Movie Statistics
-    # =====================================
-
-    movie_stats = (
-        df.groupby("movie_id")
-        .agg(
-            avg_rating=("rating", "mean"),
-            ratings_count=("rating", "count")
-        )
-        .reset_index()
-    )
-
-    movie_stats["popularity_score"] = (
-
-        movie_stats["avg_rating"]
-
-        *
-
-        np.log1p(
-            movie_stats["ratings_count"]
-        )
-
-    )
-
-    movie_stats["popularity_score"] /= (
-        movie_stats[
-            "popularity_score"
-        ].max()
-    )
-
-    popularity_dict = dict(
-        zip(
-            movie_stats["movie_id"],
-            movie_stats["popularity_score"]
-        )
-    )
-
-    movie_counts = dict(
-        zip(
-            movie_stats["movie_id"],
-            movie_stats["ratings_count"]
-        )
-    )
-
-    # =====================================
-    # Watched Movies
-    # =====================================
-
-    watched = set(
-        user_history[
-            "movie_id"
-        ]
-    )
-
-    # =====================================
-    # Candidate Pool
-    # =====================================
-
-    candidates = list(
-
-        set(
-
-            movie_stats[
-                movie_stats[
-                    "ratings_count"
-                ] >= min_ratings
-            ]["movie_id"]
-
-        )
-
-        - watched
-
-    )
-
-    print(
-        f"Candidates: {len(candidates)}"
-    )
-
-    if not candidates:
-
-        raise ValueError(
-            "No candidate movies found."
-        )
-
-    # =====================================
-    # Stage 1:
-    # Pure SVD Ranking
-    # =====================================
-
-    svd_predictions = []
-
-    for movie_id in candidates:
-
-        svd_score = model.predict(
-            user_id,
-            movie_id
-        ).est
-
-        svd_predictions.append(
-            (
-                movie_id,
-                svd_score
-            )
-        )
-
-    svd_predictions.sort(
-        key=lambda x: x[1],
-        reverse=True
-    )
-
-    
-
-    # =====================================
-    # Stage 2:
-    # Hybrid Re-ranking
-    # =====================================
-
-    predictions = []
-
-    for movie_id in candidates:
-
-        svd_score = model.predict(
-            user_id,
-            movie_id
-        ).est
-
-        pop_score = popularity_dict.get(
-            movie_id,
-            0
-        )
-
-        hybrid_score = (
-
-            svd_weight
-            * svd_score
-
-            +
-
-            pop_weight
-            * (pop_score * 5)
-
-        )
-
-        predictions.append(
-
-            (
-                movie_id,
-                hybrid_score,
-                svd_score
-            )
-
-        )
-
-    predictions.sort(
-        key=lambda x: x[1],
-        reverse=True
-    )
-
-    # =====================================
-    # Metadata
-    # =====================================
-
-    meta_cols = [
-        c
-        for c in ["title", "year"]
-        if c in df.columns
-    ]
-
-    if meta_cols:
-
-        movie_meta = (
-
-            df.drop_duplicates(
-                "movie_id"
-            )
-
-            .set_index(
-                "movie_id"
-            )[meta_cols]
-
-        )
-
-    else:
-
-        movie_meta = pd.DataFrame()
-
-    results = []
-
-    for rank, (
-        movie_id,
-        hybrid_score,
-        svd_score
-    ) in enumerate(
-
-        predictions[:top_n],
-
-        start=1
-
-    ):
-
-        if (
-            not movie_meta.empty
-            and movie_id
-            in movie_meta.index
-        ):
-
-            row_meta = movie_meta.loc[
-                movie_id
-            ]
-
-            title = row_meta[
-                "title"
-            ]
-
-            year = row_meta[
-                "year"
-            ]
-
-        else:
-
-            title = (
-                f"Movie {movie_id}"
-            )
-
-            year = "N/A"
-
-        results.append({
-
-            "rank":
-            rank,
-
-            "movie_id":
-            movie_id,
-
-            "title":
-            title,
-
-            "year":
-            year,
-
-            "predicted_rating":
-            round(
-                svd_score,
-                3
-            ),
-
-            "hybrid_score":
-            round(
-                hybrid_score,
-                3
-            ),
-
-            "ratings_count":
-            int(
-                movie_counts.get(
-                    movie_id,
-                    0
-                )
-            )
-
-        })
-
-    return pd.DataFrame(
-        results
-    )
-
-# ==========================
-# User History
-# ==========================
-
-def get_user_history(
-    user_id,
-    top_n=10
-):
-
-    df = load_data()
-
-    history = (
-
-        df[
-            df["user_id"]
-            == user_id
-        ]
-
-        .sort_values(
-            "rating",
-            ascending=False
-        )
-
-        .head(top_n)
-
-    )
-
-    return history[
-        [
-            "movie_id",
-            "title",
-            "year",
-            "rating"
-        ]
-    ]
-
-# ==========================
-# Dataset Stats
-# ==========================
-
-def get_dataset_stats():
-
-    df = load_data()
-
-    return {
-        "total_ratings": f"{len(df):,}",
-        "unique_users": f"{df['user_id'].nunique():,}",
-        "unique_movies": f"{df['movie_id'].nunique():,}",
-        "avg_rating": round(df["rating"].mean(), 2),
-    }
-
-# ==========================
-# CLI TESTING
-# ==========================
 
 if __name__ == "__main__":
-
-    stats = (
-        get_dataset_stats()
-    )
-
-    print(
-        "\nDATASET STATS\n"
-    )
-
-    for k, v in stats.items():
-
-        print(
-            f"{k}: {v}"
-        )
-
-    df = load_data()
-
-    heavy_user = (
-
-        df[
-            "user_id"
-        ]
-
-        .value_counts()
-
-        .idxmax()
-
-    )
-
-    print(
-        f"\nHEAVY USER: {heavy_user}"
-    )
-
-    print(
-        "\nUSER HISTORY\n"
-    )
-
-    print(
-
-        get_user_history(
-            heavy_user
-        )
-
-    )
-
-    print(
-        "\nRECOMMENDATIONS\n"
-    )
-
-    recs = recommend_movies(
-        user_id=heavy_user,
-        model_name="SVD",
-        top_n=10,
-        min_ratings=20
-    )
-
-    print(recs)
-
-    print("\nHEAVY USER RECS")
-    print(
-        recommend_movies(
-            2439493,
-            top_n=10
-        )
-    )
-    print("\nCOLD USER RECS")
-    print(
-        recommend_movies(
-            788,
-            top_n=10
-        )
-    )
+    main()

@@ -1,0 +1,7 @@
+# Free hosting on render.com: New > Blueprint > choose this repository.
+services:
+  - type: web
+    name: nextreel
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/health

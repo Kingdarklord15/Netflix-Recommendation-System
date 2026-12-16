@@ -1,89 +1,41 @@
-import os
-import pickle
-import pandas as pd
+"""Item-based collaborative filtering: find titles that get similar ratings.
 
-from surprise import Dataset
-from surprise import Reader
-from surprise import KNNWithMeans
+1. Two titles are similar when the same people are pleasantly surprised by both.
+2. To predict a title, look at similar titles the user already rated.
+"""
 
-# ==========================
-# Load Training Data
-# ==========================
+import numpy as np
 
-print("Loading training data...")
+from src.averages import Averages, same_cells
 
-train_df = pd.read_csv(
-    "data/processed/train.csv"
-)
 
-print("Original Shape:", train_df.shape)
+class ItemCF:
+    def __init__(self, neighbours=300, caution=100):
+        self.neighbours = neighbours
+        self.caution = caution  # trust a pair less when only a few people rated both
 
-# ==========================
-# Active User Filtering
-# ==========================
+    def fit(self, ratings):
+        self.averages = Averages().fit(ratings)
+        surprises = self.averages.surprises(ratings)
+        seen = same_cells(ratings, np.ones(ratings.nnz))
 
-user_counts = train_df["user_id"].value_counts()
+        dot = (surprises.T @ surprises).toarray()
+        rated_both = (seen.T @ seen).toarray()
+        squares = (surprises.multiply(surprises).T @ seen).toarray()
 
-active_users = user_counts[
-    user_counts >= 10
-].index
+        similarity = dot / np.sqrt(squares * squares.T + 1e-6)
+        similarity = np.maximum(similarity * rated_both / (rated_both + self.caution), 0)
+        np.fill_diagonal(similarity, 0)
 
-train_df = train_df[
-    train_df["user_id"].isin(active_users)
-]
+        k = min(self.neighbours, len(similarity))
+        cutoff = np.partition(similarity, -k, axis=0)[-k]
+        self.similarity = np.where(similarity >= cutoff, similarity, 0).astype("float32")
+        return self
 
-print("Filtered Shape:", train_df.shape)
+    def predict_stars(self, history):
+        seen = same_cells(history, np.ones(history.nnz))
+        weighted_sum = self.averages.surprises(history) @ self.similarity
+        total_weight = seen @ self.similarity
+        return self.averages.predict_stars(history) + weighted_sum / (total_weight + 0.5)
 
-# ==========================
-# Convert To Surprise Format
-# ==========================
-
-reader = Reader(
-    rating_scale=(1, 5)
-)
-
-train_data = Dataset.load_from_df(
-    train_df[
-        ["user_id", "movie_id", "rating"]
-    ],
-    reader
-)
-
-trainset = train_data.build_full_trainset()
-
-# ==========================
-# Item-Based CF
-# ==========================
-
-sim_options = {
-    "name": "cosine",
-    "user_based": False
-}
-
-model = KNNWithMeans(
-    k=40,
-    min_k=3,
-    sim_options=sim_options,
-    verbose=True
-)
-
-print("\nTraining ItemCF...")
-
-model.fit(trainset)
-
-# ==========================
-# Save Model
-# ==========================
-
-os.makedirs(
-    "models",
-    exist_ok=True
-)
-
-with open(
-    "models/itemcf.pkl",
-    "wb"
-) as f:
-    pickle.dump(model, f)
-
-print("\nItemCF model saved!")
+    rank_scores = predict_stars

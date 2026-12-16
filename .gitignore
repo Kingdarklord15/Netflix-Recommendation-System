@@ -1,0 +1,10 @@
+# The Netflix Prize data may not be redistributed, so it must never be committed.
+data/
+
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+.venv/
+venv/
+.DS_Store
